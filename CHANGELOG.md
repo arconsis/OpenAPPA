@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.51.0](https://github.com/archestra-ai/OpenAPPA/compare/v0.50.0...v0.51.0) (2026-12-21)
+
+
+### Features
+
+* **google-workspace:** add a multi-user target for Google Drive reads ([#1139](https://github.com/archestra-ai/OpenAPPA/issues/1139)) ([f37427f](https://github.com/archestra-ai/OpenAPPA/commit/f37427fc44430242fcaabc87baa89b96c3a3b241))
+
+
+### Miscellaneous Chores
+
+* **deps:** bump Go, x/net, DHI Python base, npm-12 and brace-expansion in images ([#1145](https://github.com/archestra-ai/OpenAPPA/issues/1145)) ([16923db](https://github.com/archestra-ai/OpenAPPA/commit/16923dba5d7d5ebf1b949dfbecd5c03e961d21d2))
+
 ## [0.50.0](https://github.com/archestra-ai/OpenAPPA/compare/v0.49.0...v0.50.0) (2026-12-19)
 
 
