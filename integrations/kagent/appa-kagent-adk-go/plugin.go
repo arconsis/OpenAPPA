@@ -276,6 +276,16 @@ type AppaPluginKagent struct {
 	// included, and only the plugin knows which calls it answered. The
 	// after-tool point drops the entry it reads.
 	answered map[string]struct{}
+	// dispatches holds the call id each open ordinary call crossed with,
+	// from its proposal to its result. The run's end drops what no result
+	// reached.
+	dispatches map[dispatchKey]string
+}
+
+// dispatchKey names one function call of one run.
+type dispatchKey struct {
+	invocationID string
+	callID       string
 }
 
 const (
@@ -325,6 +335,7 @@ func New(cfg Config) (*AppaPluginKagent, error) {
 		opened:           map[trajectoryIDs]struct{}{},
 		crossed:          map[string]string{},
 		answered:         map[string]struct{}{},
+		dispatches:       map[dispatchKey]string{},
 	}
 	p.returnTool = &returnGate{plugin: p}
 	p.contextID = cfg.ContextID
@@ -363,7 +374,45 @@ func (p *AppaPluginKagent) closeInvocation(invocationID string) {
 	p.mu.Lock()
 	delete(p.invocationIDs, invocationID)
 	delete(p.pausedSpawns, invocationID)
+	for key := range p.dispatches {
+		if key.invocationID == invocationID {
+			delete(p.dispatches, key)
+		}
+	}
 	p.mu.Unlock()
+}
+
+// openDispatch gives a function call the id it crosses the wire with. The
+// runtime lets calls of one trajectory overlap only when each carries an
+// id, and it accepts an id once per conversation. Models number their calls
+// anew in every turn, so the id is the plugin's own and never the model's.
+//
+// A call without a function-call id crosses without one, and the runtime
+// then admits one call at a time. Two open calls under one function-call id
+// cannot be told apart at their results, so the second fails closed.
+func (p *AppaPluginKagent) openDispatch(invocationID, callID string) (string, error) {
+	if callID == "" {
+		return "", nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := dispatchKey{invocationID, callID}
+	if _, open := p.dispatches[key]; open {
+		return "", failClosed("two open calls share the function-call id %s", callID)
+	}
+	id := rand.Text()
+	p.dispatches[key] = id
+	return id, nil
+}
+
+// closeDispatch returns the id the call crossed with, and forgets it.
+func (p *AppaPluginKagent) closeDispatch(invocationID, callID string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := dispatchKey{invocationID, callID}
+	id := p.dispatches[key]
+	delete(p.dispatches, key)
+	return id
 }
 
 func (p *AppaPluginKagent) consumePausedSpawn(invocationID string) bool {
@@ -1396,6 +1445,19 @@ func (p *AppaPluginKagent) beforeTool(ctx agent.Context, t tool.Tool, args map[s
 		return nil, nil
 	}
 	call := toolCallEvent(ids.rootID, spelled, plainJSON(orEmpty(args)), ids.childID, ruling)
+	allowed := false
+	if t.Name() != ReservedTool && !IsSpawn(spelled) {
+		id, err := p.openDispatch(ctx.InvocationID(), ctx.FunctionCallID())
+		if err != nil {
+			return nil, err
+		}
+		withCallID(call, id)
+		defer func() {
+			if !allowed {
+				p.closeDispatch(ctx.InvocationID(), ctx.FunctionCallID())
+			}
+		}()
+	}
 	if p.discovery != nil {
 		run := p.discovery.run(ctx.InvocationID())
 		run.mu.Lock()
@@ -1414,6 +1476,7 @@ func (p *AppaPluginKagent) beforeTool(ctx agent.Context, t tool.Tool, args map[s
 	}
 	switch decision.Kind {
 	case "allow_call", "pass_control":
+		allowed = true
 		return nil, nil
 	case "deny_call":
 		p.rememberReviews(ctx.InvocationID(), decision.Review)
@@ -1496,7 +1559,9 @@ func (p *AppaPluginKagent) afterTool(ctx agent.Context, t tool.Tool, args, resul
 			return nil, failClosed("appa answered the spawn result with %s", decision.Kind)
 		}
 	}
-	decision, err := p.post(ctx, toolResultEvent(ids.rootID, spelled, arguments, outcome, ids.childID))
+	report := toolResultEvent(ids.rootID, spelled, arguments, outcome, ids.childID)
+	withCallID(report, p.closeDispatch(ctx.InvocationID(), ctx.FunctionCallID()))
+	decision, err := p.post(ctx, report)
 	if err != nil {
 		return nil, err
 	}
@@ -1545,6 +1610,7 @@ func (p *AppaPluginKagent) onToolError(ctx agent.Context, t tool.Tool, args map[
 		return nil, failClosed("the tool %s is outside the gated inventory, and its failure cannot cross", t.Name())
 	}
 	failure := toolResultEvent(ids.rootID, spelled, plainJSON(orEmpty(args)), failureOutcome(toolErr.Error()), ids.childID)
+	withCallID(failure, p.closeDispatch(ctx.InvocationID(), ctx.FunctionCallID()))
 	if IsSpawn(spelled) {
 		failure = spawnResultEvent(ids.rootID, spelled, plainJSON(orEmpty(args)), failureOutcome(toolErr.Error()), "", "", ids.childID)
 	}
