@@ -320,6 +320,7 @@ func (c *fakeContext) forCall(id string) *fakeContext {
 }
 
 func (c *fakeContext) Session() session.Session { return c.session }
+func (c *fakeContext) SessionID() string        { return c.session.ID() }
 func (c *fakeContext) InvocationID() string     { return c.invocationID }
 func (c *fakeContext) AgentName() string        { return c.agentName }
 func (c *fakeContext) FunctionCallID() string   { return c.functionCallID }

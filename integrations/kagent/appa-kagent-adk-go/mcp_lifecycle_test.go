@@ -88,14 +88,17 @@ func TestEntriesOfOneServerMergeAndKeepTheirApprovals(t *testing.T) {
 
 func discoveryRuntime(t *testing.T) string {
 	t.Helper()
-	binary := os.Getenv("APPA_TEST_RUNTIME_BIN")
-	if binary == "" {
-		t.Skip("set APPA_TEST_RUNTIME_BIN to run against the real APPA runtime")
+	binary, image := os.Getenv("APPA_TEST_RUNTIME_BIN"), os.Getenv("APPA_TEST_RUNTIME_IMAGE")
+	if binary == "" && image == "" {
+		t.Skip("set APPA_TEST_RUNTIME_BIN or APPA_TEST_RUNTIME_IMAGE to run against the real APPA runtime")
 	}
 	directory := t.TempDir()
 	config := filepath.Join(directory, "appa.toml")
-	if err := os.WriteFile(config, []byte("[externals]\ntimeout_ms = 30000\nmax_body_bytes = 65536\n[policy]\nversion = 2\n[[policy.tool]]\nname = 'read'\n[[policy.tool]]\nname = 'late'\n"), 0600); err != nil {
+	if err := os.WriteFile(config, []byte("[externals]\ntimeout_ms = 30000\nmax_body_bytes = 65536\n[policy]\nversion = 2\n[[policy.tool]]\nname = 'read'\n[[policy.tool]]\nname = 'late'\n"), 0644); err != nil {
 		t.Fatal(err)
+	}
+	if binary == "" {
+		return awaitRuntime(t, runtimeContainer(t, image, config), nil)
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -115,6 +118,30 @@ func discoveryRuntime(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { command.Process.Kill(); command.Wait(); log.Close() })
+	return awaitRuntime(t, address, func() []byte {
+		data, _ := os.ReadFile(log.Name())
+		return data
+	})
+}
+
+func runtimeContainer(t *testing.T, image, config string) string {
+	t.Helper()
+	out, err := exec.Command("docker", "run", "-d", "--rm", "--platform", "linux/amd64", "-p", "127.0.0.1::18787",
+		"-v", config+":/etc/appa/appa.toml:ro", image).Output()
+	if err != nil {
+		t.Fatalf("docker run: %v", err)
+	}
+	id := strings.TrimSpace(string(out))
+	t.Cleanup(func() { _ = exec.Command("docker", "rm", "-f", id).Run() })
+	port, err := exec.Command("docker", "port", id, "18787/tcp").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(strings.Split(string(port), "\n")[0])
+}
+
+func awaitRuntime(t *testing.T, address string, logs func() []byte) string {
+	t.Helper()
 	client := http.Client{Timeout: time.Second}
 	// Debug runtimes fingerprint their executable before binding. Allow
 	// that startup work on CI; this does not change discovery's deadline.
@@ -129,7 +156,10 @@ func discoveryRuntime(t *testing.T) string {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	data, _ := os.ReadFile(filepath.Join(directory, "runtime.log"))
+	var data []byte
+	if logs != nil {
+		data = logs()
+	}
 	t.Fatalf("runtime did not start: %s", data)
 	return ""
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/kagent-dev/kagent/go/adk/pkg/models"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/tool"
@@ -27,6 +28,7 @@ type discoveryContext struct {
 	agent.ReadonlyContext
 	observation *toolsetObservation
 	deadline    context.Context
+	values      context.Context // see sessionContext
 }
 
 func (ctx discoveryContext) Deadline() (time.Time, bool) { return ctx.deadline.Deadline() }
@@ -36,7 +38,7 @@ func (ctx discoveryContext) Value(key any) any {
 	if _, ok := key.(discoveryContextKey); ok {
 		return ctx.observation
 	}
-	return ctx.ReadonlyContext.Value(key)
+	return ctx.values.Value(key)
 }
 
 func newDiscoveredToolset(transport mcp.Transport, filter []string) (*discoveredToolset, error) {
@@ -87,7 +89,7 @@ func (set *discoveredToolset) discover(ctx agent.ReadonlyContext) ([]tool.Tool, 
 	deadline, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	observation := toolsetObservation{discovery: Discovery{Status: DiscoveryUnavailable, Detail: "MCP connection or metadata discovery did not complete"}}
-	tools, err := set.inner.Tools(discoveryContext{ReadonlyContext: ctx, observation: &observation, deadline: deadline})
+	tools, err := set.inner.Tools(discoveryContext{ReadonlyContext: ctx, observation: &observation, deadline: deadline, values: models.WithSessionID(ctx, ctx.SessionID())})
 	if err != nil && ctx.Err() != nil {
 		return nil, observation, ctx.Err()
 	}

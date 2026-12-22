@@ -1506,6 +1506,15 @@ func (p *AppaPluginKagent) afterTool(ctx agent.Context, t tool.Tool, args, resul
 }
 
 func (p *AppaPluginKagent) onToolError(ctx agent.Context, t tool.Tool, args map[string]any, toolErr error) (map[string]any, error) {
+	if _, runs := t.(interface {
+		Run(agent.Context, any) (map[string]any, error)
+	}); runs {
+		// The after-tool point follows. By then kagent's own error
+		// callback has turned the error into an ordinary result map, and
+		// that map must not cross as the success of the same call. A name
+		// that resolves to no tool never reaches the after-tool point.
+		p.answerOwn(ctx.FunctionCallID())
+	}
 	var own *FailClosedError
 	if errors.As(toolErr, &own) {
 		// The plugin's own gate stopped this call: already reported,

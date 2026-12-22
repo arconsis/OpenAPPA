@@ -3,7 +3,8 @@
 # is on while APPA_ENABLED is true; without it the image serves the
 # stock runtime.
 #
-# KAGENT_IMAGE must be the version go.mod pins and the cluster runs.
+# The kagent image below must be the version go.mod pins and the cluster
+# runs.
 FROM --platform=$BUILDPLATFORM golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS build
 ARG TARGETOS TARGETARCH
 WORKDIR /src

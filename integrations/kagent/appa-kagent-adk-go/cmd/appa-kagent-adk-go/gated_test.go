@@ -50,6 +50,10 @@ name = "read_public"
 delta = {}
 
 [[policy.tool]]
+name = "broken"
+delta = {}
+
+[[policy.tool]]
 name = "read_salary"
 delta = { audience = ["hr"] }
 
@@ -117,11 +121,13 @@ func startRuntime(t *testing.T) string {
 	return ""
 }
 
-// ranTools is an MCP server that records which calls reached it.
+// ranTools is an MCP server that records which calls reached it, and
+// the credential of every request.
 type ranTools struct {
-	mu    sync.Mutex
-	calls []string
-	url   string
+	mu     sync.Mutex
+	calls  []string
+	tokens []string
+	url    string
 }
 
 func (r *ranTools) count(name string) int {
@@ -139,15 +145,24 @@ func (r *ranTools) count(name string) int {
 func startTools(t *testing.T) *ranTools {
 	r := &ranTools{}
 	server := mcp.NewServer(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
-	for _, name := range []string{"read_public", "read_salary", "publish", "restart", "not_in_policy"} {
+	for _, name := range []string{"read_public", "read_salary", "publish", "restart", "broken", "not_in_policy"} {
 		mcp.AddTool(server, &mcp.Tool{Name: name, Description: name}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
 			r.mu.Lock()
 			r.calls = append(r.calls, name)
 			r.mu.Unlock()
+			if name == "broken" {
+				return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "disk quota exceeded"}}}, nil, nil
+			}
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "output of " + name}}}, nil, nil
 		})
 	}
-	endpoint := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil))
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.mu.Lock()
+		r.tokens = append(r.tokens, req.Header.Get("Authorization"))
+		r.mu.Unlock()
+		handler.ServeHTTP(w, req)
+	}))
 	t.Cleanup(endpoint.Close)
 	r.url = endpoint.URL
 	return r
@@ -242,8 +257,9 @@ type actor struct {
 }
 
 // startActor assembles one agent as run() does, up to the task store:
-// kagent 1.0 keeps tasks in its controller, the test in memory.
-func startActor(t *testing.T, runtimeURL, modelURL, toolsURL string) actor {
+// kagent 1.0 keeps tasks in its controller, the test in memory. edit
+// changes the compiled config before the gate reads it.
+func startActor(t *testing.T, runtimeURL, modelURL, toolsURL string, edit ...func(*configv1.ADKConfig)) actor {
 	t.Helper()
 	t.Setenv("OPENAI_API_KEY", "unused")
 	t.Setenv(appaEnabledEnv, "true")
@@ -257,6 +273,9 @@ func startActor(t *testing.T, runtimeURL, modelURL, toolsURL string) actor {
 		Model:     &configv1.ADKModelConfig{Model: "m", Provider: &configv1.ADKModelConfig_Openai{Openai: &configv1.ADKOpenAI{BaseUrl: modelURL}}},
 		HttpTools: []*configv1.ADKHTTPMCPServerConfig{{Params: &configv1.ADKHTTPConnectionParams{Url: toolsURL}}},
 	}}
+	for _, change := range edit {
+		change(config)
+	}
 	if err := g.admit(config, slog.Default()); err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +307,7 @@ func startActor(t *testing.T, runtimeURL, modelURL, toolsURL string) actor {
 func (a actor) send(message *a2atype.Message) *a2atype.Task {
 	a.t.Helper()
 	ctx, cancel := context.WithTimeout(a2aclient.AttachServiceParams(a.t.Context(), a2aclient.ServiceParams{
-		a2atype.SvcParamExtensions: {apia2a.HITLExtensionURI}, "x-user-id": {"ana@example.com"},
+		a2atype.SvcParamExtensions: {apia2a.HITLExtensionURI}, "x-user-id": {"ana@example.com"}, "authorization": {"Bearer caller"},
 	}), 50*time.Second)
 	defer cancel()
 	result, err := a.client.SendMessage(ctx, &a2atype.SendMessageRequest{Message: message})
@@ -406,5 +425,50 @@ func TestAGatedAgentFailsClosedWithoutItsRuntime(t *testing.T) {
 	agent := startActor(t, "http://127.0.0.1:1", modelURL, tools.url)
 	if task := agent.run("ctx", "read_public"); task.Status.State != a2atype.TaskStateFailed || len(tools.calls) != 0 {
 		t.Errorf("state %s, calls %v", task.Status.State, tools.calls)
+	}
+}
+
+// kagent 1.0 answers a tool error with a result map. The gate must not
+// report that map as the success of the call it already reported.
+func TestAFailedToolCallReachesTheModelAsItsError(t *testing.T) {
+	runtimeURL := startRuntime(t)
+	modelURL, _ := startModel(t)
+	tools := startTools(t)
+	task := startActor(t, runtimeURL, modelURL, tools.url).run("ctx-broken", "broken")
+	if answer := text(task); !strings.Contains(answer, "disk quota exceeded") || strings.Contains(answer, "withheld") {
+		t.Errorf("the model did not read the tool's own error: %s", answer)
+	}
+}
+
+// With an STS configured, an MCP server gets the exchanged token on
+// every request and never the caller's own.
+func TestAnMCPServerGetsTheExchangedTokenOnly(t *testing.T) {
+	runtimeURL := startRuntime(t)
+	modelURL, _ := startModel(t)
+	tools := startTools(t)
+	var issuer string
+	exchange := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if req.URL.Path == "/token" {
+			_, _ = io.WriteString(w, `{"access_token":"exchanged","issued_token_type":"urn:ietf:params:oauth:token-type:jwt","token_type":"Bearer","expires_in":3600}`)
+			return
+		}
+		_, _ = fmt.Fprintf(w, `{"issuer":%q,"token_endpoint":%q}`, issuer, issuer+"/token")
+	}))
+	t.Cleanup(exchange.Close)
+	issuer = exchange.URL
+	wellKnown := issuer + "/.well-known/oauth-authorization-server"
+	agent := startActor(t, runtimeURL, modelURL, tools.url, func(config *configv1.ADKConfig) {
+		config.Runtime.TokenPropagation = &configv1.TokenPropagationConfig{Enabled: true, StsWellKnownUri: &wellKnown}
+	})
+	if task := agent.run("ctx-sts", "publish"); task.Status.State != a2atype.TaskStateCompleted || tools.count("publish") != 1 {
+		t.Fatalf("state %s, calls %v\n%s", task.Status.State, tools.calls, text(task))
+	}
+	tools.mu.Lock()
+	defer tools.mu.Unlock()
+	for _, token := range tools.tokens {
+		if token != "Bearer exchanged" {
+			t.Fatalf("an MCP request carried %q; all: %q", token, tools.tokens)
+		}
 	}
 }

@@ -10,10 +10,12 @@ import (
 	"log/slog"
 	"strings"
 
+	adkagent "google.golang.org/adk/v2/agent"
 	adkplugin "google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	adksession "google.golang.org/adk/v2/session"
 	adktool "google.golang.org/adk/v2/tool"
+	"google.golang.org/genai"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/kagent-dev/kagent/go/adk/pkg/agent"
@@ -72,13 +74,21 @@ func CreateDiscoveryRunnerConfig(
 	}
 	var adkPlugins []*adkplugin.Plugin
 	if stsPlugin != nil {
-		p, err := stsPlugin.ADKPlugin()
+		// The gate lists the MCP tools at the user message, before ADK's
+		// before-run point. The exchange has to be done by then, or that
+		// listing carries the caller's own token.
+		p, err := adkplugin.New(adkplugin.Config{
+			Name: "kagent-sts-token-propagation",
+			OnUserMessageCallback: func(ctx adkagent.InvocationContext, _ *genai.Content) (*genai.Content, error) {
+				return stsPlugin.BeforeRunCallback(ctx)
+			},
+			BeforeRunCallback: stsPlugin.BeforeRunCallback,
+			AfterRunCallback:  stsPlugin.AfterRunCallback,
+		})
 		if err != nil {
 			return runner.Config{}, nil, fmt.Errorf("failed to create STS ADK plugin: %w", err)
 		}
-		if p != nil {
-			adkPlugins = append(adkPlugins, p)
-		}
+		adkPlugins = append(adkPlugins, p)
 	}
 	return runner.Config{
 		AppName:        appName,

@@ -18,7 +18,7 @@ Set these on the agent's container.
 |---|---|
 | `APPA_ENABLED` | `true` turns the gate on. Unset or `false` runs the stock runtime, **without any protection**. Any other value refuses the start. |
 | `APPA_RUNTIME_URL` | Base URL of the `appa-runtime`. Required while the gate is on. |
-| `APPA_SESSION_PRINCIPAL` | `wire` sends the kagent user as the session's principal. Set it only together with the same value on the runtime. The user must then be an email address, or the runtime refuses the session. Default `none`. |
+| `APPA_SESSION_PRINCIPAL` | `wire` sends the kagent user as the session's principal. Set it only together with the same value on the runtime. The user must then be an email address, or the runtime refuses the session. The name is only as trustworthy as kagent's own authentication; kagent's default lets the client name any user. Default `none`. |
 | `APPA_KAGENT_OPENAI_REASONING_EFFORT` | Fills `reasoning_effort` where the model config leaves it unset. |
 | `APPA_GUIDE`, `APPA_GUIDE_MCP_URL` | Upstream's policy-writing agent. Not tested on kagent 1.0. |
 
@@ -39,13 +39,19 @@ Set these on the agent's container.
   startup.
 - The builtin tools (`bash`, `read_file`, `write_file`, ...) are gated
   too. A policy without a rule for them blocks them. Their policy names
-  are `host/kagent/<name>`.
+  are `host/kagent/<name>`. The file tools reach every path the agent's
+  process can: its config, its tokens and the conversation database.
 - Without its runtime, an agent refuses every run. So does a conversation
   the runtime no longer knows, for example after a restart without a
-  volume.
+  volume, and one forked from a kagent checkpoint.
 - `/hook` on the runtime has no authentication. Whoever reaches it can
   answer for an agent, including approvals. Do not allow `bash` to an
-  agent that can reach the runtime.
+  agent that can reach the runtime. The runtime chart's default
+  `networkPolicy.ingress` selects the agent pods of kagent 0.10; set it
+  to the Substrate worker pods. Every agent on those workers can then
+  reach `/hook`.
+- The model reads the full result of an MCP Apps tool. Stock kagent
+  replaces it with a short notice.
 
 ## Tests
 

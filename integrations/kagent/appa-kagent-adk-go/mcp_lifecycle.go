@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/kagent-dev/kagent/go/adk/pkg/models"
 	"github.com/kagent-dev/kagent/go/adk/pkg/sts"
 	configv1 "github.com/kagent-dev/kagent/go/api/gen/kagent/config/v1"
 	"google.golang.org/adk/v2/agent"
@@ -499,8 +500,18 @@ func (t *discoveredMCPTool) Run(ctx agent.Context, args any) (map[string]any, er
 			return result, err
 		}
 	}
-	return t.mcpRunnable.Run(ctx, values)
+	return t.mcpRunnable.Run(sessionContext{Context: ctx, values: models.WithSessionID(ctx, ctx.SessionID())}, values)
 }
+
+// sessionContext carries the native session id as a context value. The
+// MCP client hides ADK's methods from the HTTP transport, and kagent's
+// STS header provider finds the exchanged token by that id.
+type sessionContext struct {
+	agent.Context
+	values context.Context
+}
+
+func (ctx sessionContext) Value(key any) any { return ctx.values.Value(key) }
 
 // awaitApproval pauses a tool the Agent marks requireApproval. It
 // returns nil, nil once a person approved the call. Adapted from kagent
