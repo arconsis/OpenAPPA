@@ -265,7 +265,12 @@ func (d *MCPDiscovery) validate(ctx context.Context, ids trajectoryIDs, inventor
 		if check.Tool == "" || (check.Status != "valid" && check.Status != "invalid" && check.Status != "unknown") {
 			return report, failClosed("invalid MCP inventory validation status")
 		}
-		checked[check.Tool] = check.Status
+		// The runtime reports the observed tools, and then every rule that
+		// matched none of them, under the rule's bare name. A rule for the
+		// same tool name on another server says nothing about this tool.
+		if _, known := checked[check.Tool]; !known || check.Status != "unknown" {
+			checked[check.Tool] = check.Status
+		}
 	}
 	for _, observed := range inventory.Tools {
 		if observed.Tool == ControlTool {
