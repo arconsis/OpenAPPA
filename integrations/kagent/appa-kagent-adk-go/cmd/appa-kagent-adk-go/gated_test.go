@@ -128,6 +128,33 @@ type ranTools struct {
 	calls  []string
 	tokens []string
 	url    string
+	// overlap holds every call back until that many are running at once.
+	overlap, running int
+	full             chan struct{}
+}
+
+// expectOverlap makes the next n calls wait for each other.
+func (r *ranTools) expectOverlap(n int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.overlap, r.running, r.full = n, 0, make(chan struct{})
+}
+
+func (r *ranTools) enter(name string) {
+	r.mu.Lock()
+	r.calls = append(r.calls, name)
+	full := r.full
+	if r.running++; r.overlap > 0 && r.running == r.overlap {
+		close(full)
+		r.overlap, r.full = 0, nil
+	}
+	r.mu.Unlock()
+	if full != nil {
+		select {
+		case <-full:
+		case <-time.After(5 * time.Second):
+		}
+	}
 }
 
 func (r *ranTools) count(name string) int {
@@ -147,9 +174,7 @@ func startTools(t *testing.T) *ranTools {
 	server := mcp.NewServer(&mcp.Implementation{Name: "fixture", Version: "1"}, nil)
 	for _, name := range []string{"read_public", "read_salary", "publish", "restart", "broken", "not_in_policy"} {
 		mcp.AddTool(server, &mcp.Tool{Name: name, Description: name}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
-			r.mu.Lock()
-			r.calls = append(r.calls, name)
-			r.mu.Unlock()
+			r.enter(name)
 			if name == "broken" {
 				return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "disk quota exceeded"}}}, nil, nil
 			}
@@ -172,7 +197,8 @@ var offerPattern = regexp.MustCompile(`offer_id[^A-Za-z0-9]+([A-Za-z0-9_-]+)`)
 
 // startModel is an OpenAI endpoint that plays the last user message: a
 // list of tool names, called one per turn. "remedy" takes the last
-// offer the runtime quoted.
+// offer the runtime quoted. "a+b" calls both in one turn. After "sameids"
+// every turn numbers its calls from zero again, as some models do.
 func startModel(t *testing.T) (string, *[]string) {
 	var mu sync.Mutex
 	offered := &[]string{}
@@ -200,7 +226,7 @@ func startModel(t *testing.T) (string, *[]string) {
 		}
 		mu.Unlock()
 		var script []string
-		answered, last, offer := 0, "", ""
+		answered, last, offer, turns, sameIDs := 0, "", "", 0, false
 		for _, message := range request.Messages {
 			content, _ := json.Marshal(message.Content)
 			var plain string
@@ -216,7 +242,10 @@ func startModel(t *testing.T) (string, *[]string) {
 			switch message.Role {
 			case "user":
 				if after, found := strings.CutPrefix(plain, "run: "); found {
-					script, answered = strings.Fields(after), 0
+					script, answered, turns = strings.Fields(after), 0, 0
+					if sameIDs = script[0] == "sameids"; sameIDs {
+						script = script[1:]
+					}
 				}
 			case "tool":
 				answered++
@@ -228,19 +257,30 @@ func startModel(t *testing.T) (string, *[]string) {
 		}
 		reply := map[string]any{"role": "assistant", "content": "final: " + last}
 		finish := "stop"
-		if answered < len(script) {
-			name, args := script[answered], "{}"
-			switch name {
-			case "remedy":
-				name, args = appakagentadk.ReservedTool, fmt.Sprintf(`{"offer_id":%q}`, offer)
-			case "bash":
-				args = `{"command":"touch ` + os.Getenv("APPA_TEST_MARKER") + `"}`
+		for done := 0; turns < len(script); turns++ {
+			if done += strings.Count(script[turns], "+") + 1; done > answered {
+				break
+			}
+		}
+		if turns < len(script) {
+			var calls []any
+			for i, name := range strings.Split(script[turns], "+") {
+				args := "{}"
+				switch name {
+				case "remedy":
+					name, args = appakagentadk.ReservedTool, fmt.Sprintf(`{"offer_id":%q}`, offer)
+				case "bash":
+					args = `{"command":"touch ` + os.Getenv("APPA_TEST_MARKER") + `"}`
+				}
+				id := fmt.Sprintf("call_%d_%d", len(request.Messages), i)
+				if sameIDs {
+					id = fmt.Sprintf("call_%d", i)
+				}
+				calls = append(calls, map[string]any{"id": id, "type": "function",
+					"function": map[string]any{"name": name, "arguments": args}})
 			}
 			finish = "tool_calls"
-			reply = map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{
-				"id": fmt.Sprintf("call_%d_%d", len(request.Messages), answered), "type": "function",
-				"function": map[string]any{"name": name, "arguments": args},
-			}}}
+			reply = map[string]any{"role": "assistant", "content": nil, "tool_calls": calls}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"id": "x", "object": "chat.completion", "created": 1, "model": "m",
@@ -416,6 +456,72 @@ func TestAGatedAgentOnKagent1(t *testing.T) {
 		if done.Status.State != a2atype.TaskStateCompleted || tools.count("restart") != want {
 			t.Errorf("approve=%v: state %s, restarts %d, want %d\n%s", approved, done.Status.State, tools.count("restart"), want, text(done))
 		}
+	}
+}
+
+// Calls of one turn run at the same time, and each result reaches the
+// runtime under its own call. The policy still decides about each of them.
+func TestCallsOfOneTurnRunInParallel(t *testing.T) {
+	runtimeURL := startRuntime(t)
+	modelURL, _ := startModel(t)
+	tools := startTools(t)
+	marker := filepath.Join(t.TempDir(), "bash-ran")
+	t.Setenv("APPA_TEST_MARKER", marker)
+	agent := startActor(t, runtimeURL, modelURL, tools.url)
+
+	started := time.Now()
+	tools.expectOverlap(3)
+	task := agent.run("ctx-parallel", "read_public+read_public+publish")
+	if tools.count("read_public") != 2 || tools.count("publish") != 1 || time.Since(started) > 5*time.Second {
+		t.Fatalf("calls %v after %s\n%s", tools.calls, time.Since(started), text(task))
+	}
+	for _, refused := range []string{"outstanding", "withheld"} {
+		if strings.Contains(text(task), refused) {
+			t.Errorf("a parallel call was refused (%s): %s", refused, text(task))
+		}
+	}
+
+	// A failing and a forbidden call leave their neighbours alone.
+	task = agent.run("ctx-parallel", "read_public+broken+bash")
+	if tools.count("read_public") != 3 || !strings.Contains(text(task), "disk quota exceeded") {
+		t.Errorf("calls %v\n%s", tools.calls, text(task))
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the shell ran without a rule")
+	}
+
+	// Salary data read next to another call still blocks publishing.
+	agent.run("ctx-parallel", "read_salary remedy read_salary+read_public publish")
+	if tools.count("read_salary") != 1 || tools.count("read_public") != 4 || tools.count("publish") != 1 {
+		t.Errorf("after the salary read: %v", tools.calls)
+	}
+}
+
+// The runtime accepts a call id once per conversation.
+func TestAModelMayReuseItsCallIDsInALaterTurn(t *testing.T) {
+	runtimeURL := startRuntime(t)
+	modelURL, _ := startModel(t)
+	tools := startTools(t)
+	agent := startActor(t, runtimeURL, modelURL, tools.url)
+	agent.run("ctx-ids", "sameids read_public+publish read_public+publish read_public")
+	if tools.count("read_public") != 3 || tools.count("publish") != 2 {
+		t.Errorf("calls %v", tools.calls)
+	}
+}
+
+// A call that waits for a person doesn't hold up the call next to it.
+func TestAnApprovalNextToAnotherCall(t *testing.T) {
+	runtimeURL := startRuntime(t)
+	modelURL, _ := startModel(t)
+	tools := startTools(t)
+	agent := startActor(t, runtimeURL, modelURL, tools.url)
+	paused := agent.run("ctx-approve", "restart remedy+read_public restart")
+	if paused.Status.State != a2atype.TaskStateInputRequired || tools.count("restart") != 0 || tools.count("read_public") != 1 {
+		t.Fatalf("state %s, calls %v\n%s", paused.Status.State, tools.calls, text(paused))
+	}
+	done := agent.send(rule(paused, true))
+	if done.Status.State != a2atype.TaskStateCompleted || tools.count("restart") != 1 || tools.count("read_public") != 1 {
+		t.Errorf("state %s, calls %v\n%s", done.Status.State, tools.calls, text(done))
 	}
 }
 

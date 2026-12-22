@@ -98,6 +98,14 @@ func toolResultEvent(rootID, tool string, arguments, outcome any, childID string
 	return wire
 }
 
+// withCallID names the call an event belongs to, so the runtime can tell
+// overlapping calls apart. An empty id stays off the wire.
+func withCallID(wire map[string]any, id string) {
+	if id != "" {
+		wire["call_id"] = id
+	}
+}
+
 func spawnResumeEvent(rootID, tool string, arguments any, spawnedID, childID string) map[string]any {
 	wire := event("spawn_resume", rootID, childID)
 	wire["tool"] = tool

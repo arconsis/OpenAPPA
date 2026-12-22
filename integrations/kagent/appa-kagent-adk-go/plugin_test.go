@@ -498,7 +498,9 @@ func TestAnOpenedInvocationKeepsItsIdsWhenTheHeadersChangeMidRun(t *testing.T) {
 		t.Fatalf("the first call must pass: %v", err)
 	}
 	sess.withHeaders(map[string]any{rootHeader: "root-ctx", SpawnBindingHeader: "binding-root-ctx"})
-	if _, err := p.beforeTool(strict(newFakeContext(sess)), &fakeTool{"k8s_get_pods"}, map[string]any{}); err != nil {
+	second := newFakeContext(sess)
+	second.functionCallID = "fc-2"
+	if _, err := p.beforeTool(strict(second), &fakeTool{"k8s_get_pods"}, map[string]any{}); err != nil {
 		t.Fatalf("the second call must pass: %v", err)
 	}
 	// The turn end reads the same pin: it closes the turn the prompt and
@@ -554,7 +556,11 @@ func TestEachParentOpensTheSharedChildSessionUnderItsOwnRoot(t *testing.T) {
 		{"protocol": float64(1), "adapter": "kagent", "event": "tool_call", "root_id": "root-2", "child_id": "child-ctx", "tool": "mcp:server-08e41db0f96ead55c0f5060212bbab69ea691ef7ca97123f038d72b7294acee7/k8s_get_pods", "arguments": map[string]any{}},
 		{"protocol": float64(1), "adapter": "kagent", "event": "turn_end", "root_id": "root-2", "child_id": "child-ctx"},
 	}
-	if got := h.recorded(); !reflect.DeepEqual(got, want) {
+	got := h.recorded()
+	for _, event := range got {
+		delete(event, "call_id") // random, TestACallAndItsResultCrossUnderOneID
+	}
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("each parent must open and drive the shared child session under its own root: got %v, want %v", got, want)
 	}
 }
@@ -628,6 +634,41 @@ func TestARootSessionStillOpensOnceAtItsFirstContent(t *testing.T) {
 
 // -- the tool gate ------------------------------------------------
 
+func TestACallAndItsResultCrossUnderOneID(t *testing.T) {
+	h := newHook(t, allow, allow, ack, ack, allow)
+	p := pluginOver(t, h)
+	sess := newFakeSession("s1")
+	first, second := newFakeContext(sess), newFakeContext(sess)
+	second.functionCallID = "fc-2"
+	scale := &fakeTool{"k8s_scale"}
+	propose := func(ctx *fakeContext) error {
+		_, err := p.beforeTool(ctx, scale, map[string]any{})
+		return err
+	}
+	if err := errors.Join(propose(first), propose(second)); err != nil {
+		t.Fatalf("two calls must overlap: %v", err)
+	}
+	// Two open calls under one id could swap their results.
+	mustFailClosed(t, propose(first), "a second open call under one function-call id")
+	for _, ctx := range []*fakeContext{second, first} {
+		if _, err := p.afterTool(ctx, scale, map[string]any{}, map[string]any{"ok": true}, nil); err != nil {
+			t.Fatalf("the result must cross: %v", err)
+		}
+	}
+	// A later turn may use the model's id again; the wire gets a new one.
+	if err := propose(first); err != nil {
+		t.Fatalf("a finished call's id must be free again: %v", err)
+	}
+	var ids []string
+	for _, event := range h.recorded() {
+		id, _ := event["call_id"].(string)
+		ids = append(ids, id)
+	}
+	if len(ids) != 5 || ids[0] == "" || ids[0] == ids[1] || ids[2] != ids[1] || ids[3] != ids[0] || ids[4] == ids[0] || ids[4] == "" {
+		t.Errorf("call ids: %v", ids)
+	}
+}
+
 func TestAnAllowedCallPassesAndADeniedCallAnswersTheModel(t *testing.T) {
 	h := newHook(t, allow, map[string]any{"protocol": 1, "decision": "deny_call", "feedback": "blocked: quotes offer offer-1"})
 	p := pluginOver(t, h)
@@ -636,6 +677,7 @@ func TestAnAllowedCallPassesAndADeniedCallAnswersTheModel(t *testing.T) {
 	if err != nil || allowed != nil {
 		t.Fatalf("an allowed call must pass untouched, got %v, %v", allowed, err)
 	}
+	ctx.functionCallID = "fc-2"
 	deniedResult, err := p.beforeTool(ctx, &fakeTool{"k8s_scale"}, map[string]any{"replicas": 30})
 	if err != nil {
 		t.Fatalf("a denied call must answer the model, not fail: %v", err)
@@ -652,7 +694,9 @@ func TestAnAllowedCallPassesAndADeniedCallAnswersTheModel(t *testing.T) {
 		"tool":      "mcp:server-08e41db0f96ead55c0f5060212bbab69ea691ef7ca97123f038d72b7294acee7/k8s_scale",
 		"arguments": map[string]any{"replicas": float64(3)},
 	}
-	if got := h.recorded()[0]; !reflect.DeepEqual(got, wantEvent) {
+	event := h.recorded()[0]
+	delete(event, "call_id") // random, TestACallAndItsResultCrossUnderOneID
+	if got := event; !reflect.DeepEqual(got, wantEvent) {
 		t.Errorf("the tool_call event drifted: got %v, want %v", got, wantEvent)
 	}
 }
@@ -697,6 +741,7 @@ func TestEveryToolCrossesUnderItsInventorySpellingAndAssertsNoSpawn(t *testing.T
 	p := pluginOver(t, h)
 	ctx := newFakeContext(newFakeSession("s1"))
 	for _, name := range []string{"kagent__NS__billing_agent", "k8s_scale", "ask_user"} {
+		ctx.functionCallID = "fc-" + name
 		if _, err := p.beforeTool(ctx, &fakeTool{name}, map[string]any{}); err != nil {
 			t.Fatalf("the %s call must pass: %v", name, err)
 		}

@@ -6,7 +6,7 @@ kagent 1.0.1. `main` stays a mirror of
 this directory is ported; `VERIFICATION.md` and `../IMPLEMENTATION.md`
 still describe the upstream versions.
 
-Image: `ghcr.io/arconsis/appa-kagent-adk-go:v0.50.0-kagent-1.0.1-r2`
+Image: `ghcr.io/arconsis/appa-kagent-adk-go:v0.50.0-kagent-1.0.1-r3`
 (amd64, arm64). It is kagent's `golang-adk:1.0.1` with `/app` replaced.
 Pin it by digest; the version tag moves with this branch.
 
@@ -29,6 +29,11 @@ Set these on the agent's container.
   would share one history in the runtime.
 - The user is sent only with `APPA_SESSION_PRINCIPAL=wire`. The runtime's
   default refuses a session that names one.
+- Tool calls the model makes in one turn run in parallel. Each call and
+  its result carry an id of the plugin (`call_id`), which the runtime
+  needs to tell open calls apart. The policy still decides about each
+  call. Upstream's Go plugin sends no id, so the runtime admits one call
+  at a time and refuses the others (`outstanding_call`).
 - MCP servers are merged per URL, because kagent 1.0 lists a server twice
   when only some of its tools need approval.
 - `requireApproval` on the Agent asks before the policy decides, so a
