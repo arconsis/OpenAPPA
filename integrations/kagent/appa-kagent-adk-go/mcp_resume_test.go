@@ -163,3 +163,43 @@ func TestMCPResumeDispatcherUsesOnlyCurrentValidatedHandle(t *testing.T) {
 		t.Fatal("closed invocation remained available")
 	}
 }
+
+// A pause and a rejection are answers of the harness. The runtime hears
+// of the call only once it may run.
+func TestAnAgentApprovalComesBeforeThePolicyDecision(t *testing.T) {
+	h := newHook(t, map[string]any{"protocol": 1, "decision": "allow_call"})
+	p := pluginOver(t, h)
+	restart := &discoveredMCPTool{mcpRunnable: &namedRunnable{fakeTool{"restart"}}, spelling: "mcp:server-1/restart", approvals: map[string]bool{"restart": true}}
+	call := func() *fakeContext { return newFakeContext(newFakeSession("session")) }
+	for _, step := range []struct {
+		ctx        *fakeContext
+		key, value string
+	}{
+		{call(), "status", "confirmation_requested"},
+		{call().resumed(false), "result", "Tool call was rejected by user."},
+	} {
+		answer, err := p.beforeTool(step.ctx, restart, map[string]any{})
+		if err != nil || answer[step.key] != step.value {
+			t.Fatalf("got %v, %v, want %s", answer, err, step.value)
+		}
+		if reported, err := p.afterTool(step.ctx, restart, map[string]any{}, answer, nil); reported != nil || err != nil {
+			t.Fatalf("the harness's own answer must pass untouched: %v, %v", reported, err)
+		}
+	}
+	if got := h.kinds(); len(got) != 0 {
+		t.Fatalf("a call that did not run crossed: %v", got)
+	}
+	if answer, err := p.beforeTool(call().resumed(true), restart, map[string]any{}); answer != nil || err != nil {
+		t.Fatalf("the approved call must reach its decision: %v, %v", answer, err)
+	}
+	if got := h.kinds(); len(got) != 1 || got[0] != "tool_call" {
+		t.Fatalf("the approved call was not decided: %v", got)
+	}
+}
+
+type namedRunnable struct{ fakeTool }
+
+func (*namedRunnable) Declaration() *genai.FunctionDeclaration { return nil }
+func (*namedRunnable) Run(agent.Context, any) (map[string]any, error) {
+	return map[string]any{}, nil
+}

@@ -31,6 +31,10 @@ Set these on the agent's container.
   default refuses a session that names one.
 - MCP servers are merged per URL, because kagent 1.0 lists a server twice
   when only some of its tools need approval.
+- `requireApproval` on the Agent asks before the policy decides, so a
+  person may approve a call that the policy then blocks. If the policy
+  needs a human approval for the same tool, both ask, and the Agent asks
+  again for the repeated call. Use one of the two per tool.
 
 ## Limits
 

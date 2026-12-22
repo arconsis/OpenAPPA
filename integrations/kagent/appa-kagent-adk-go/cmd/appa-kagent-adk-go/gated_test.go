@@ -440,6 +440,27 @@ func TestAFailedToolCallReachesTheModelAsItsError(t *testing.T) {
 	}
 }
 
+// requireApproval on the Agent and a human approval in the policy both
+// ask. A one-time release of the policy must outlive the Agent's pause.
+func TestAnAgentApprovalAndAPolicyApprovalBothHold(t *testing.T) {
+	runtimeURL := startRuntime(t)
+	modelURL, _ := startModel(t)
+	tools := startTools(t)
+	agent := startActor(t, runtimeURL, modelURL, tools.url, func(config *configv1.ADKConfig) {
+		config.Agent.HttpTools[0].Tools, config.Agent.HttpTools[0].RequireApproval = []string{"restart"}, true
+	})
+	task := agent.run("ctx-both", "restart remedy restart")
+	for pause := 1; pause <= 3; pause++ {
+		if task.Status.State != a2atype.TaskStateInputRequired || tools.count("restart") != 0 {
+			t.Fatalf("pause %d: state %s, restarts %d\n%s", pause, task.Status.State, tools.count("restart"), text(task))
+		}
+		task = agent.send(rule(task, true))
+	}
+	if task.Status.State != a2atype.TaskStateCompleted || tools.count("restart") != 1 {
+		t.Errorf("state %s, restarts %d, want 1\n%s", task.Status.State, tools.count("restart"), text(task))
+	}
+}
+
 // With an STS configured, an MCP server gets the exchanged token on
 // every request and never the caller's own.
 func TestAnMCPServerGetsTheExchangedTokenOnly(t *testing.T) {

@@ -1341,6 +1341,20 @@ func (p *AppaPluginKagent) beforeTool(ctx agent.Context, t tool.Tool, args map[s
 		args = orEmpty(args)
 		args["_appa_actor"] = actor
 	}
+	if requiresApproval(ctx, t) {
+		// The Agent's own approval comes first and the policy decides when
+		// the call is about to run. The other order spends a one-time
+		// release of the policy on the pause, and reports the pause as the
+		// result of a call that never ran.
+		answer, err := awaitApproval(ctx, t.Name())
+		if err != nil {
+			return nil, failClosed("%v", err)
+		}
+		if answer != nil {
+			p.answerOwn(ctx.FunctionCallID())
+			return answer, nil
+		}
+	}
 	ruling := ""
 	if t.Name() == ReservedTool {
 		offer, _ := args["offer_id"].(string)

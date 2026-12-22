@@ -513,6 +513,17 @@ type sessionContext struct {
 
 func (ctx sessionContext) Value(key any) any { return ctx.values.Value(key) }
 
+// requiresApproval reports whether the Agent marks this tool
+// requireApproval.
+func requiresApproval(ctx agent.Context, t tool.Tool) bool {
+	if resumed, ok := t.(*mcpResumeTool); ok {
+		selected, available := resumed.selected(ctx)
+		return available && selected.approvals[selected.Name()]
+	}
+	discovered, ok := t.(*discoveredMCPTool)
+	return ok && discovered.approvals[discovered.Name()]
+}
+
 // awaitApproval pauses a tool the Agent marks requireApproval. It
 // returns nil, nil once a person approved the call. Adapted from kagent
 // go/adk/pkg/agent/approval.go at af84a618cb6b (Apache-2.0); kagent 1.0
