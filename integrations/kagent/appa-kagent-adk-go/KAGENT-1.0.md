@@ -6,7 +6,7 @@ kagent 1.0.1. `main` stays a mirror of
 this directory is ported; `VERIFICATION.md` and `../IMPLEMENTATION.md`
 still describe the upstream versions.
 
-Image: `ghcr.io/arconsis/appa-kagent-adk-go:v0.50.0-kagent-1.0.1-r3`
+Image: `ghcr.io/arconsis/appa-kagent-adk-go:v0.50.0-kagent-1.0.1-r4`
 (amd64, arm64). It is kagent's `golang-adk:1.0.1` with `/app` replaced.
 Pin it by digest; the version tag moves with this branch.
 

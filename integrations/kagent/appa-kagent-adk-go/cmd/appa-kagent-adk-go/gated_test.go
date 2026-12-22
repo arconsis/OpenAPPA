@@ -42,8 +42,17 @@ max_body_bytes = 262144
 [externals.authorities.reviewer]
 builtin = "hitl"
 
+[aliases.mcp]
+elsewhere = ["server-0000000000000000000000000000000000000000000000000000000000000000"]
+
 [policy]
 version = 2
+
+# Another agent's server has a tool of the same name
+[[policy.tool]]
+name = "read_public"
+server = "elsewhere"
+delta = {}
 
 [[policy.tool]]
 name = "read_public"

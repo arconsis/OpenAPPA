@@ -13,7 +13,7 @@ permissions:
 
 env:
   IMAGE: ghcr.io/arconsis/appa-kagent-adk-go
-  VERSION: v0.50.0-kagent-1.0.1-r3
+  VERSION: v0.50.0-kagent-1.0.1-r4
   # ghcr.io/archestra-ai/appa-runtime:v0.50.0
   RUNTIME: ghcr.io/archestra-ai/appa-runtime@sha256:734f86ff7a771689f93b8567773c79a798d5271b315d65dc370ff99c00901ace
 
