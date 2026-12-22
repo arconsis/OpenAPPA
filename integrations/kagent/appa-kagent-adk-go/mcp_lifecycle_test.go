@@ -14,30 +14,75 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kagent-dev/kagent/go/api/adk"
+	configv1 "github.com/kagent-dev/kagent/go/api/gen/kagent/config/v1"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/genai"
 )
 
+func httpServer(url string, approval bool, tools ...string) *configv1.ADKHTTPMCPServerConfig {
+	return &configv1.ADKHTTPMCPServerConfig{Params: &configv1.ADKHTTPConnectionParams{Url: url}, Tools: tools, RequireApproval: approval}
+}
+
+var testControl = ControlToolset{URL: "http://appa:18787/mcp", Tools: []string{ReservedTool}}
+
 func TestDiscoveryRequiresUnambiguousConfiguredSources(t *testing.T) {
-	reserved := adk.HttpMcpServerConfig{Params: adk.StreamableHTTPConnectionParams{Url: "http://appa:8080/mcp"}, Tools: []string{ReservedTool}}
-	external := adk.HttpMcpServerConfig{Params: adk.StreamableHTTPConnectionParams{Url: "https://mcp.example.com/mcp"}}
-	for _, config := range []*adk.AgentConfig{nil, {}, {HttpTools: []adk.HttpMcpServerConfig{external}}, {HttpTools: []adk.HttpMcpServerConfig{external, external, reserved}}} {
-		if _, err := newMCPDiscovery(config, nil); err == nil {
-			t.Fatal("accepted missing runtime source or duplicate endpoint")
+	const url = "https://mcp.example.com/mcp"
+	for name, row := range map[string]struct {
+		config  *configv1.ADKAgentConfig
+		control ControlToolset
+	}{
+		"no config":                        {nil, testControl},
+		"no control toolset":               {&configv1.ADKAgentConfig{}, ControlToolset{URL: testControl.URL}},
+		"one endpoint twice, unfiltered":   {&configv1.ADKAgentConfig{HttpTools: []*configv1.ADKHTTPMCPServerConfig{httpServer(url, false), httpServer(url, false)}}, testControl},
+		"one tool twice":                   {&configv1.ADKAgentConfig{HttpTools: []*configv1.ADKHTTPMCPServerConfig{httpServer(url, false, "a"), httpServer(url, true, "a")}}, testControl},
+		"approval without a tool list":     {&configv1.ADKAgentConfig{HttpTools: []*configv1.ADKHTTPMCPServerConfig{httpServer(url, true)}}, testControl},
+		"the runtime as an agent's server": {&configv1.ADKAgentConfig{HttpTools: []*configv1.ADKHTTPMCPServerConfig{httpServer(testControl.URL, false, "x")}}, testControl},
+	} {
+		if _, err := newMCPDiscovery(row.config, row.control, false, nil); err == nil {
+			t.Errorf("%s: accepted", name)
 		}
 	}
-	discovery, err := newMCPDiscovery(&adk.AgentConfig{HttpTools: []adk.HttpMcpServerConfig{external, reserved}}, nil)
+	discovery, err := newMCPDiscovery(&configv1.ADKAgentConfig{HttpTools: []*configv1.ADKHTTPMCPServerConfig{httpServer(url, false)}}, testControl, true, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if discovery.connections[0].control || !discovery.connections[1].control || len(discovery.connections[0].names) != 0 {
 		t.Fatal("external source became a control toolset or acquired a filter")
 	}
-	id, err := mcpSourceID(external.Params.Url)
+	if !discovery.connections[0].params.PropagateToken || discovery.connections[1].params.PropagateToken {
+		t.Fatal("the caller's token must reach declared servers and never the policy runtime")
+	}
+	id, err := mcpSourceID(url)
 	if err != nil || discovery.connections[0].server != id {
 		t.Fatal("configured and discovered source identities differ")
+	}
+}
+
+// kagent 1.0 sets requireApproval per entry, so one server appears twice.
+func TestEntriesOfOneServerMergeAndKeepTheirApprovals(t *testing.T) {
+	const url = "https://mcp.example.com/mcp"
+	config := &configv1.ADKAgentConfig{HttpTools: []*configv1.ADKHTTPMCPServerConfig{httpServer(url, false, "read"), httpServer(url, true, "write")}}
+	discovery, err := newMCPDiscovery(config, testControl, false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(discovery.connections) != 2 {
+		t.Fatalf("got %d connections, want the server and the runtime", len(discovery.connections))
+	}
+	merged := discovery.connections[0]
+	if merged.approvals["read"] || !merged.approvals["write"] || len(merged.names) != 2 {
+		t.Fatalf("merged entry drifted: %+v", merged)
+	}
+	if len(config.HttpTools[0].Tools) != 1 {
+		t.Fatal("merging changed the source config")
+	}
+	names := map[string]bool{}
+	for _, resumed := range discovery.resumeTools() {
+		names[resumed.Name()] = true
+	}
+	if len(names) != 2 || !names["write"] || !names[ReservedTool] {
+		t.Fatalf("only a tool that can pause needs a resume dispatcher, got %v", names)
 	}
 }
 

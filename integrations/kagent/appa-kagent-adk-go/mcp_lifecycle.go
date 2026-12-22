@@ -8,20 +8,20 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 
-	kagentagent "github.com/kagent-dev/kagent/go/adk/pkg/agent"
 	"github.com/kagent-dev/kagent/go/adk/pkg/sts"
-	"github.com/kagent-dev/kagent/go/api/adk"
+	configv1 "github.com/kagent-dev/kagent/go/api/gen/kagent/config/v1"
 	"google.golang.org/adk/v2/agent"
 	"google.golang.org/adk/v2/model"
 	"google.golang.org/adk/v2/tool"
 	"google.golang.org/adk/v2/tool/toolutils"
 	"google.golang.org/genai"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type observedTool struct {
@@ -81,59 +81,117 @@ func (*MCPDiscovery) Name() string        { return "appa_mcp_tools" }
 func (*MCPDiscovery) Description() string { return "" }
 func (*MCPDiscovery) IsLongRunning() bool { return false }
 
-func newMCPDiscovery(config *adk.AgentConfig, stsPlugin *sts.TokenPropagationPlugin) (*MCPDiscovery, error) {
-	// The gated entrypoint appends this reserved source after checking user
-	// configuration. Never interpret an arbitrary last source as runtime tools.
-	if config == nil || len(config.HttpTools) == 0 {
-		return nil, failClosed("gated runner requires its reserved runtime toolset")
-	}
-	reserved := config.HttpTools[len(config.HttpTools)-1].Tools
-	if !slices.Equal(reserved, []string{ReservedTool}) && !slices.Equal(reserved, RuntimeTools) {
-		return nil, failClosed("gated runner has no reserved runtime toolset")
-	}
-	seen := make(map[string]bool)
-	check := func(endpoint string) error {
-		id, err := mcpSourceID(endpoint)
-		if err != nil {
-			return err
+// mcpEntry is one MCP server entry of the rendered config, whichever
+// transport it uses.
+type mcpEntry struct {
+	path      string
+	params    mcpServerParams
+	tools     []string
+	approvals map[string]bool
+	// shape is the entry without its tools and approval switch. Two
+	// entries of one endpoint merge only while their shapes are equal.
+	shape proto.Message
+}
+
+// mcpEntries reads the MCP servers off the config and merges entries of
+// one endpoint. kagent 1.0 puts requireApproval on a whole entry, so an
+// Agent names a server twice to pause some of its tools only. The gate
+// identifies a source by its endpoint and needs one connection to it.
+func mcpEntries(config *configv1.ADKAgentConfig, propagate bool, provider DynamicHeaderProvider) ([]mcpEntry, error) {
+	var entries []mcpEntry
+	byURL := map[string]int{}
+	add := func(entry mcpEntry, requireApproval bool) error {
+		if _, err := mcpSourceID(entry.params.URL); err != nil {
+			return fmt.Errorf("%s: %w", entry.path, err)
 		}
-		if seen[id] {
-			return failClosed("MCP endpoint is configured more than once; combine its tool filters and approval requirements")
+		if requireApproval && len(entry.tools) == 0 {
+			return failClosed("%s requires approval but lists no tools; name the tools that need approval", entry.path)
 		}
-		seen[id] = true
+		entry.approvals = map[string]bool{}
+		for _, name := range entry.tools {
+			entry.approvals[name] = requireApproval
+		}
+		at, seen := byURL[entry.params.URL]
+		if !seen {
+			byURL[entry.params.URL] = len(entries)
+			entries = append(entries, entry)
+			return nil
+		}
+		first := &entries[at]
+		if len(first.tools) == 0 || len(entry.tools) == 0 || !proto.Equal(first.shape, entry.shape) {
+			return failClosed("%s and %s name one MCP endpoint; both must list their tools and share all other settings", first.path, entry.path)
+		}
+		for _, name := range entry.tools {
+			if _, twice := first.approvals[name]; twice {
+				return failClosed("%s and %s both list the tool %s", first.path, entry.path, name)
+			}
+			first.approvals[name] = requireApproval
+		}
+		first.tools = append(slices.Clone(first.tools), entry.tools...)
 		return nil
 	}
-	for _, c := range config.HttpTools {
-		if err := check(c.Params.Url); err != nil {
+	for index, c := range config.GetHttpTools() {
+		shape := proto.CloneOf(c)
+		shape.Tools, shape.RequireApproval = nil, false
+		p := c.GetParams()
+		if err := add(mcpEntry{path: fmt.Sprintf("http_tools[%d]", index), tools: c.Tools, shape: shape, params: mcpServerParams{
+			URL: p.GetUrl(), Headers: p.GetHeaders(), AllowedHeaders: c.AllowedHeaders, PropagateToken: propagate, HeaderProvider: provider,
+			ServerType: "http", TokenPassthrough: c.TokenPassthrough, Timeout: p.GetTimeout(), SseReadTimeout: p.GetSseReadTimeout(),
+			TLSInsecureSkipVerify: p.TlsInsecureSkipVerify, TLSCACertPath: p.TlsCaCertPath, TLSDisableSystemCAs: p.TlsDisableSystemCas,
+		}}, c.RequireApproval); err != nil {
 			return nil, err
 		}
 	}
-	for _, c := range config.SseTools {
-		if err := check(c.Params.Url); err != nil {
+	for index, c := range config.GetSseTools() {
+		shape := proto.CloneOf(c)
+		shape.Tools, shape.RequireApproval = nil, false
+		p := c.GetParams()
+		if err := add(mcpEntry{path: fmt.Sprintf("sse_tools[%d]", index), tools: c.Tools, shape: shape, params: mcpServerParams{
+			URL: p.GetUrl(), Headers: p.GetHeaders(), AllowedHeaders: c.AllowedHeaders, PropagateToken: propagate, HeaderProvider: provider,
+			ServerType: "sse", TokenPassthrough: c.TokenPassthrough, Timeout: p.GetTimeout(), SseReadTimeout: p.GetSseReadTimeout(),
+			TLSInsecureSkipVerify: p.TlsInsecureSkipVerify, TLSCACertPath: p.TlsCaCertPath, TLSDisableSystemCAs: p.TlsDisableSystemCas,
+		}}, c.RequireApproval); err != nil {
 			return nil, err
 		}
 	}
-	result := &MCPDiscovery{runs: make(map[string]*mcpRun)}
+	return entries, nil
+}
+
+// newMCPDiscovery builds the invocation-owned tool source. control is
+// the runtime-owned toolset, which the entrypoint builds itself; the
+// config carries only what the Agent declares.
+func newMCPDiscovery(config *configv1.ADKAgentConfig, control ControlToolset, propagate bool, stsPlugin *sts.TokenPropagationPlugin) (*MCPDiscovery, error) {
+	if config == nil {
+		return nil, failClosed("gated runner requires an agent config")
+	}
+	if !slices.Equal(control.Tools, []string{ReservedTool}) && !slices.Equal(control.Tools, RuntimeTools) {
+		return nil, failClosed("gated runner has no reserved runtime toolset")
+	}
+	controlID, err := mcpSourceID(control.URL)
+	if err != nil {
+		return nil, err
+	}
 	var provider DynamicHeaderProvider
 	if stsPlugin != nil {
 		provider = stsPlugin.HeaderProvider
 	}
-	propagate := strings.EqualFold(os.Getenv("KAGENT_PROPAGATE_TOKEN"), "true")
-	appendConnection := func(params mcpServerParams, names, approvals []string, control bool) {
-		params.PropagateToken, params.HeaderProvider = propagate, provider
-		required := make(map[string]bool)
-		for _, name := range approvals {
-			required[name] = true
+	entries, err := mcpEntries(config, propagate, provider)
+	if err != nil {
+		return nil, err
+	}
+	result := &MCPDiscovery{runs: make(map[string]*mcpRun)}
+	for _, entry := range entries {
+		server, _ := mcpSourceID(entry.params.URL) // mcpEntries checked every endpoint.
+		if server == controlID {
+			return nil, failClosed("%s names the OpenAPPA runtime, which only the gate may call", entry.path)
 		}
-		server, _ := mcpSourceID(params.URL) // Every endpoint was checked above.
-		result.connections = append(result.connections, mcpConnection{params: params, names: names, approvals: required, server: server, control: control})
+		result.connections = append(result.connections, mcpConnection{params: entry.params, names: entry.tools, approvals: entry.approvals, server: server})
 	}
-	for index, c := range config.HttpTools {
-		appendConnection(mcpServerParams{URL: c.Params.Url, Headers: c.Params.Headers, AllowedHeaders: c.AllowedHeaders, ServerType: "http", Timeout: c.Params.Timeout, SseReadTimeout: c.Params.SseReadTimeout, TLSInsecureSkipVerify: c.Params.TLSInsecureSkipVerify, TLSCACertPath: c.Params.TLSCACertPath, TLSDisableSystemCAs: c.Params.TLSDisableSystemCAs}, c.Tools, c.RequireApproval, index == len(config.HttpTools)-1)
-	}
-	for _, c := range config.SseTools {
-		appendConnection(mcpServerParams{URL: c.Params.Url, Headers: c.Params.Headers, AllowedHeaders: c.AllowedHeaders, ServerType: "sse", Timeout: c.Params.Timeout, SseReadTimeout: c.Params.SseReadTimeout, TLSInsecureSkipVerify: c.Params.TLSInsecureSkipVerify, TLSCACertPath: c.Params.TLSCACertPath, TLSDisableSystemCAs: c.Params.TLSDisableSystemCAs}, c.Tools, c.RequireApproval, false)
-	}
+	// The caller's credentials never go to the policy runtime.
+	result.connections = append(result.connections, mcpConnection{
+		params: mcpServerParams{URL: control.URL, ServerType: "http", Timeout: durationpb.New(remedyTimeout)},
+		names:  control.Tools, approvals: map[string]bool{}, server: controlID, control: true,
+	})
 	return result, nil
 }
 
@@ -436,11 +494,33 @@ func (t *discoveredMCPTool) Run(ctx agent.Context, args any) (map[string]any, er
 	if !ok {
 		return nil, fmt.Errorf("MCP arguments must be an object")
 	}
-	result, err := kagentagent.MakeApprovalCallback(t.approvals)(ctx, t, values)
-	if result != nil || err != nil {
-		return result, err
+	if t.approvals[t.Name()] {
+		if result, err := awaitApproval(ctx, t.Name()); result != nil || err != nil {
+			return result, err
+		}
 	}
-	return t.mcpRunnable.Run(ctx, args)
+	return t.mcpRunnable.Run(ctx, values)
+}
+
+// awaitApproval pauses a tool the Agent marks requireApproval. It
+// returns nil, nil once a person approved the call. Adapted from kagent
+// go/adk/pkg/agent/approval.go at af84a618cb6b (Apache-2.0); kagent 1.0
+// moved the pause into its own toolsets, which the gate replaces.
+func awaitApproval(ctx agent.Context, name string) (map[string]any, error) {
+	if confirmation := ctx.ToolConfirmation(); confirmation != nil {
+		if confirmation.Confirmed {
+			return nil, nil
+		}
+		payload, _ := confirmation.Payload.(map[string]any)
+		if reason, _ := payload["rejection_reason"].(string); reason != "" {
+			return map[string]any{"result": "Tool call was rejected by user. Reason: " + reason}, nil
+		}
+		return map[string]any{"result": "Tool call was rejected by user."}, nil
+	}
+	if err := ctx.RequestConfirmation(fmt.Sprintf("Tool '%s' requires approval before execution.", name), nil); err != nil {
+		return nil, fmt.Errorf("failed to request confirmation for tool %s: %w", name, err)
+	}
+	return map[string]any{"status": "confirmation_requested", "tool": name}, nil
 }
 
 func (d *MCPDiscovery) ProcessRequest(ctx agent.Context, req *model.LLMRequest) error {
@@ -464,25 +544,6 @@ func (d *MCPDiscovery) ProcessRequest(ctx agent.Context, req *model.LLMRequest) 
 	sort.Strings(names)
 	for _, name := range names {
 		if err := toolutils.PackTool(req, run.selected[name]); err != nil {
-			return err
-		}
-	}
-	apps := make(map[string]bool)
-	for _, observation := range run.observations {
-		for _, candidate := range observation.discovery.Tools {
-			ui, _ := candidate.Meta["ui"].(map[string]any)
-			uri, _ := ui["resourceUri"].(string)
-			if uri == "" {
-				uri, _ = candidate.Meta["ui/resourceUri"].(string)
-			}
-			if uri != "" && run.selected[candidate.Name] != nil {
-				apps[candidate.Name] = true
-			}
-		}
-	}
-	if len(apps) > 0 {
-		_, err := kagentagent.MakeMCPAppModelResultCallback(apps)(ctx, req)
-		if err != nil {
 			return err
 		}
 	}

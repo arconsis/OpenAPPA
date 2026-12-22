@@ -137,6 +137,7 @@ func (h *hook) kinds() []string {
 func testInventory(t *testing.T) Inventory {
 	t.Helper()
 	inventory, err := BuildInventory(InventorySpec{
+		Builtins: BuiltinGroups{AskUser: true},
 		MCPServers: []MCPServerSpec{{
 			Path:  "http_tools[0]",
 			URL:   "http://demo-tools.kagent.svc.cluster.local:3000/mcp",

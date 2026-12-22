@@ -201,17 +201,30 @@ type Config struct {
 	// Timeouts are per request, so the client needs none of its own.
 	HTTPClient *http.Client
 	Discovery  *MCPDiscovery
+	// ContextID reads the public A2A conversation id of a run. kagent
+	// 1.0 keeps every conversation under one fixed native session id in
+	// the actor's own database, so on that runtime the session id names
+	// no trajectory: all agents would share one. With ContextID set the
+	// id it returns replaces the session id, and a run without one is
+	// refused. Nil keeps the session id.
+	ContextID func(context.Context) string
+	// OmitPrincipal keeps the session's user off the wire. A runtime
+	// that does not read principals (APPA_SESSION_PRINCIPAL=none, its
+	// default) refuses a session start that names one.
+	OmitPrincipal bool
 }
 
 // AppaPluginKagent posts one wire event per gated ADK callback and
 // enforces the answered decision. Construct it with New and register
 // the plugin ADKPlugin returns.
 type AppaPluginKagent struct {
-	hookURL   string
-	mcpURL    string
-	client    *http.Client
-	inventory Inventory
-	discovery *MCPDiscovery
+	hookURL       string
+	mcpURL        string
+	client        *http.Client
+	inventory     Inventory
+	discovery     *MCPDiscovery
+	contextID     func(context.Context) string
+	omitPrincipal bool
 	// returnTool is the tool a child scope stops through. adk-go
 	// resolves the call from the request the plugin registered it on.
 	returnTool *returnGate
@@ -314,6 +327,8 @@ func New(cfg Config) (*AppaPluginKagent, error) {
 		answered:         map[string]struct{}{},
 	}
 	p.returnTool = &returnGate{plugin: p}
+	p.contextID = cfg.ContextID
+	p.omitPrincipal = cfg.OmitPrincipal
 	p.discovery = cfg.Discovery
 	if p.discovery != nil {
 		p.discovery.plugin = p
@@ -336,7 +351,7 @@ func New(cfg Config) (*AppaPluginKagent, error) {
 // session state of this run, so every callback inside the run carries
 // one (root, child) pair, and the next run classifies afresh.
 func (p *AppaPluginKagent) openInvocation(ictx agent.InvocationContext) trajectoryIDs {
-	ids := classify(ictx.Session())
+	ids := p.classify(ictx, ictx.Session())
 	p.mu.Lock()
 	p.invocationIDs[ictx.InvocationID()] = ids
 	p.mu.Unlock()
@@ -368,7 +383,8 @@ func (p *AppaPluginKagent) idsFor(ctx agent.Context) (trajectoryIDs, bool) {
 		return ids, true
 	}
 	if sess := ctx.Session(); sess != nil {
-		return classify(sess), true
+		ids := p.classify(ctx, sess)
+		return ids, ids.rootID != ""
 	}
 	return trajectoryIDs{}, false
 }
@@ -675,12 +691,22 @@ func truncate(body []byte, limit int) string {
 // itself. The runtime main lands the headers of each request before
 // its run, so the same session id classifies under a different root
 // when a different parent delegates into it.
-func classify(sess session.Session) trajectoryIDs {
-	root := lineageRoot(sess)
-	if root != "" && root != sess.ID() {
-		return trajectoryIDs{rootID: root, childID: sess.ID()}
+//
+// The scope's own id is the session id, or the public conversation id
+// where the runtime supplies one (Config.ContextID). An empty root id
+// means the runtime supplied none, and the caller fails closed.
+func (p *AppaPluginKagent) classify(ctx context.Context, sess session.Session) trajectoryIDs {
+	own := sess.ID()
+	if p.contextID != nil {
+		if own = p.contextID(ctx); own == "" {
+			return trajectoryIDs{}
+		}
 	}
-	return trajectoryIDs{rootID: sess.ID()}
+	root := lineageRoot(sess)
+	if root != "" && root != own {
+		return trajectoryIDs{rootID: root, childID: own}
+	}
+	return trajectoryIDs{rootID: own}
 }
 
 func lineageRoot(sess session.Session) string {
@@ -865,7 +891,11 @@ func (p *AppaPluginKagent) opening(sess session.Session, ids trajectoryIDs) (map
 	}
 	if isFresh(sess) {
 		log.Printf("appa: trajectory %s opens as a root", ids.rootID)
-		return sessionStartEvent(ids.rootID, lineageHeader(sess, UserHeader)), nil
+		principal := lineageHeader(sess, UserHeader)
+		if p.omitPrincipal {
+			principal = ""
+		}
+		return sessionStartEvent(ids.rootID, principal), nil
 	}
 	return nil, nil
 }
@@ -919,6 +949,9 @@ func (p *AppaPluginKagent) onUserMessage(ictx agent.InvocationContext, userMessa
 		p.authorizeReview(ictx.InvocationID())
 	}
 	ids := p.openInvocation(ictx)
+	if ids.rootID == "" {
+		return nil, failClosed("the run carries no A2A context id, so it names no trajectory")
+	}
 	if p.discovery != nil {
 		_, err := p.discovery.prepare(agent.NewContext(ictx), ids, ids.childID != "" || !isFresh(ictx.Session()))
 		if err != nil {
@@ -1367,9 +1400,6 @@ func (p *AppaPluginKagent) beforeTool(ctx agent.Context, t tool.Tool, args map[s
 	}
 	switch decision.Kind {
 	case "allow_call", "pass_control":
-		if remote, ok := t.(*remoteApprovalTool); ok && decision.SpawnBinding != "" {
-			remote.release(ctx.FunctionCallID(), decision.SpawnBinding)
-		}
 		return nil, nil
 	case "deny_call":
 		p.rememberReviews(ctx.InvocationID(), decision.Review)
@@ -1675,7 +1705,7 @@ func (p *AppaPluginKagent) declareReturn(
 func (p *AppaPluginKagent) afterRun(ictx agent.InvocationContext) {
 	ids, pinned := p.pinnedIDs(ictx.InvocationID())
 	if !pinned {
-		ids = classify(ictx.Session())
+		ids = p.classify(ictx, ictx.Session())
 	}
 	if !p.consumePausedSpawn(ictx.InvocationID()) {
 		p.postQuiet(turnEndEvent(ids.rootID, ids.childID))

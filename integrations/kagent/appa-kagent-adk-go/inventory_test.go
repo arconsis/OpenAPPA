@@ -48,6 +48,7 @@ func TestEachClassSpellsItsTools(t *testing.T) {
 			{Path: "sse_tools[0]", URL: "https://kagent-tool-server:8084/sse", Tools: []string{"k8s_get_resources"}},
 		},
 		RemoteAgents: []RemoteAgentSpec{{Path: "remote_agents[0].name", Name: "kagent__NS__log_analyst"}},
+		Builtins:     BuiltinGroups{AskUser: true},
 	})
 	for name, want := range map[string]string{
 		"list_pods":               sourceSpelling(t, demoTools.URL, "list_pods"),
@@ -159,7 +160,8 @@ func TestARawNameDeclaredTwiceIsRefused(t *testing.T) {
 	if !errors.As(err, &refusal) || refusal.Kind != DuplicateName || refusal.Name != "list_pods" {
 		t.Errorf("a tool listed by two servers is refused, got %v", err)
 	}
-	_, err = BuildInventory(InventorySpec{MCPServers: []MCPServerSpec{{Path: "http_tools[0]", URL: "http://x:1/mcp", Tools: []string{"ask_user"}}}})
+	_, err = BuildInventory(InventorySpec{MCPServers: []MCPServerSpec{{Path: "http_tools[0]", URL: "http://x:1/mcp", Tools: []string{"ask_user"}}},
+		Builtins: BuiltinGroups{AskUser: true}})
 	if !errors.As(err, &refusal) || refusal.Kind != DuplicateName || refusal.Name != "ask_user" {
 		t.Errorf("a tool that shadows a builtin is refused, got %v", err)
 	}
@@ -231,13 +233,13 @@ func TestDespellReplacesAWholeSpellingAndLeavesEveryLongerIdentifier(t *testing.
 
 func TestTheBuiltinGroupsFollowTheSwitches(t *testing.T) {
 	plain := mustBuild(t, InventorySpec{})
-	for _, name := range []string{"load_memory", "read_file", "create_share_link"} {
+	for _, name := range []string{"ask_user", "read_file", "list_files", "bash"} {
 		if _, known := plain.Spelling(name); known {
 			t.Errorf("%s is off without its switch", name)
 		}
 	}
-	all := mustBuild(t, InventorySpec{Builtins: BuiltinGroups{Memory: true, Skills: true, ShareTools: true}})
-	for _, name := range []string{"preload_memory", "load_memory", "save_memory", "skills", "read_file", "bash", "create_share_link"} {
+	all := mustBuild(t, InventorySpec{Builtins: BuiltinGroups{AskUser: true, Files: true, FileSearch: true, Shell: true}})
+	for _, name := range []string{"ask_user", "read_file", "write_file", "edit_file", "list_files", "grep_file", "bash"} {
 		if got, known := all.Spelling(name); !known || got != BuiltinSpelling(name) {
 			t.Errorf("%s spells as %q (%v) with its switch on", name, got, known)
 		}

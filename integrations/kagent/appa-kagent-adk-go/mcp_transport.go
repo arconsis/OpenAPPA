@@ -1,5 +1,5 @@
 // MCP transport setup adapted from kagent go/adk/pkg/mcp/registry.go,
-// pinned at af84a618cb6b (Apache-2.0). Keep header precedence and TLS behavior
+// at v1.0.1, commit 558e3d761d8e (Apache-2.0). Keep header precedence and TLS behavior
 // aligned with that version. APPA owns the session so discovery and dispatch
 // use the same authenticated connection; no upstream kagent modification.
 package appakagentadk
@@ -13,11 +13,14 @@ import (
 	"os"
 	"time"
 
-	"github.com/a2aproject/a2a-go/a2asrv"
-	"github.com/go-logr/logr"
+	"github.com/a2aproject/a2a-go/v2/a2asrv"
+	"github.com/kagent-dev/kagent/go/adk/pkg/auth"
 	"github.com/kagent-dev/kagent/go/adk/pkg/constants"
 	kagentmcp "github.com/kagent-dev/kagent/go/adk/pkg/mcp"
+	"github.com/kagent-dev/kagent/go/adk/pkg/models"
+	"github.com/kagent-dev/kagent/go/pkg/logging"
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 const defaultTimeout = 30 * time.Minute
@@ -32,7 +35,7 @@ func allowedRequestHeaders(ctx context.Context, allowed []string) map[string]str
 	if !ok {
 		return nil
 	}
-	meta := callCtx.RequestMeta()
+	meta := callCtx.ServiceParams()
 	if meta == nil {
 		return nil
 	}
@@ -57,8 +60,9 @@ type mcpServerParams struct {
 	PropagateToken        bool                  // when true, Authorization is forwarded independently of AllowedHeaders
 	HeaderProvider        DynamicHeaderProvider // optional per-request headers derived from invocation context (e.g., STS exchanged access tokens)
 	ServerType            string                // "http" or "sse"
-	Timeout               *float64
-	SseReadTimeout        *float64
+	TokenPassthrough      bool                  // when true, Authorization is the caller's bearer token or the request fails
+	Timeout               *durationpb.Duration
+	SseReadTimeout        *durationpb.Duration
 	TLSInsecureSkipVerify *bool
 	TLSCACertPath         *string
 	TLSDisableSystemCAs   *bool
@@ -67,28 +71,25 @@ type mcpServerParams struct {
 // createTransport creates an MCP transport based on server type and configuration.
 // Uses the official MCP SDK (github.com/modelcontextprotocol/go-sdk/mcp).
 func createTransport(ctx context.Context, params mcpServerParams) (mcpsdk.Transport, error) {
-	log := logr.FromContextOrDiscard(ctx)
+	log := logging.FromContext(ctx)
 
 	operationTimeout := defaultTimeout
-	if params.Timeout != nil && *params.Timeout > 0 {
-		operationTimeout = max(time.Duration(*params.Timeout)*time.Second, 1*time.Second)
+	if params.Timeout != nil {
+		operationTimeout = params.Timeout.AsDuration()
 	}
 
 	httpTimeout := operationTimeout
-	if params.ServerType == "sse" && params.SseReadTimeout != nil && *params.SseReadTimeout > 0 {
-		configuredSseTimeout := time.Duration(*params.SseReadTimeout) * time.Second
+	if params.ServerType == "sse" && params.SseReadTimeout != nil {
+		configuredSseTimeout := params.SseReadTimeout.AsDuration()
 		if configuredSseTimeout > operationTimeout {
 			httpTimeout = configuredSseTimeout
-		}
-		if httpTimeout < 1*time.Second {
-			httpTimeout = 1 * time.Second
 		}
 	}
 
 	baseTransport := &http.Transport{}
 
 	if params.TLSInsecureSkipVerify != nil && *params.TLSInsecureSkipVerify {
-		log.Info("WARNING: TLS certificate verification disabled for MCP server - this is insecure and not recommended for production", "url", params.URL)
+		log.WarnContext(ctx, "TLS certificate verification disabled for MCP server", "url", params.URL)
 		baseTransport.TLSClientConfig = &tls.Config{
 			InsecureSkipVerify: true,
 		}
@@ -118,13 +119,15 @@ func createTransport(ctx context.Context, params mcpServerParams) (mcpsdk.Transp
 	}
 
 	var httpTransport http.RoundTripper = baseTransport
-	if len(params.Headers) > 0 || len(params.AllowedHeaders) > 0 || params.PropagateToken || params.HeaderProvider != nil {
+	if len(params.Headers) > 0 || len(params.AllowedHeaders) > 0 || params.PropagateToken || params.HeaderProvider != nil || params.TokenPassthrough {
 		httpTransport = &headerRoundTripper{
 			base:           baseTransport,
 			headers:        params.Headers,
 			allowedHeaders: params.AllowedHeaders,
 			propagateToken: params.PropagateToken,
 			headerProvider: params.HeaderProvider,
+
+			tokenPassthrough: params.TokenPassthrough,
 		}
 	}
 
@@ -158,22 +161,30 @@ func createTransport(ctx context.Context, params mcpServerParams) (mcpsdk.Transp
 //  3. headerProvider: runtime headers derived from ADK context, such as STS tokens.
 //  4. headers: static key/value pairs configured on the MCP server spec (highest
 //     priority — always wins).
+//
+// tokenPassthrough then replaces Authorization with the caller's bearer
+// token. A request without one fails instead of using a weaker credential.
 type headerRoundTripper struct {
 	base           http.RoundTripper
 	headers        map[string]string
 	allowedHeaders []string // header names (case-insensitive) to forward from A2A context
 	propagateToken bool     // when true, Authorization is forwarded independently
 	headerProvider DynamicHeaderProvider
+
+	tokenPassthrough bool
 }
 
 func (rt *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
 
-	// When KAGENT_PROPAGATE_TOKEN is set, forward Authorization from the incoming
+	// When token propagation is on, forward Authorization from the incoming
 	// A2A request independently of allowedHeaders.
 	if rt.propagateToken {
+		if userID := auth.UserIDFromContext(req.Context()); userID != "" {
+			req.Header.Set("X-User-Id", userID)
+		}
 		if callCtx, ok := a2asrv.CallContextFrom(req.Context()); ok {
-			if meta := callCtx.RequestMeta(); meta != nil {
+			if meta := callCtx.ServiceParams(); meta != nil {
 				if vals, ok := meta.Get(constants.AuthorizationHeader); ok && len(vals) > 0 && vals[0] != "" {
 					req.Header.Set(constants.AuthorizationHeader, vals[0])
 				}
@@ -196,6 +207,14 @@ func (rt *headerRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	// Apply static headers last — they take precedence over all dynamic sources.
 	for key, value := range rt.headers {
 		req.Header.Set(key, value)
+	}
+
+	if rt.tokenPassthrough {
+		token, ok := models.PassthroughToken(req.Context(), true)
+		if !ok {
+			return nil, fmt.Errorf("MCP token passthrough requires a caller bearer token")
+		}
+		req.Header.Set(constants.AuthorizationHeader, "Bearer "+token)
 	}
 
 	return rt.base.RoundTrip(req)

@@ -194,17 +194,19 @@ type RemoteAgentSpec struct {
 	Name string
 }
 
-// BuiltinGroups switches the manifest groups the rendered config and
-// the environment turn on. The always group needs no switch.
 // GuideSpelling is how a management tool of appa-guide crosses the wire.
 func GuideSpelling(name string) string {
 	return MCPSpelling(GuideToolset, name)
 }
 
+// BuiltinGroups switches the manifest groups the rendered config turns
+// on. kagent 1.0 gives every agent the file tools, and the shell unless
+// the platform disables it.
 type BuiltinGroups struct {
-	Memory     bool
-	Skills     bool
-	ShareTools bool
+	AskUser    bool
+	Files      bool
+	FileSearch bool
+	Shell      bool
 }
 
 // InventorySpec is what the runtime main reads off the rendered config.
@@ -246,10 +248,10 @@ func BuildInventory(spec InventorySpec) (Inventory, error) {
 		return Inventory{}, err
 	}
 	enabled := map[string]bool{
-		"always":      true,
-		"memory":      spec.Builtins.Memory,
-		"skills":      spec.Builtins.Skills,
-		"share_tools": spec.Builtins.ShareTools,
+		"ask_user":    spec.Builtins.AskUser,
+		"files":       spec.Builtins.Files,
+		"file_search": spec.Builtins.FileSearch,
+		"shell":       spec.Builtins.Shell,
 	}
 	for group, names := range groups {
 		on, known := enabled[group]

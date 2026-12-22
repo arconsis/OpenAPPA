@@ -1,0 +1,75 @@
+name: kagent image
+
+# Tests the kagent 1.0 port and publishes ghcr.io/arconsis/appa-kagent-adk-go.
+on:
+  push:
+    branches: [kagent-1.0]
+  pull_request:
+    branches: [kagent-1.0]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/arconsis/appa-kagent-adk-go
+  VERSION: v0.50.0-kagent-1.0.1
+  # ghcr.io/archestra-ai/appa-runtime:v0.50.0
+  RUNTIME: ghcr.io/archestra-ai/appa-runtime@sha256:734f86ff7a771689f93b8567773c79a798d5271b315d65dc370ff99c00901ace
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        working-directory: integrations/kagent/appa-kagent-adk-go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: integrations/kagent/appa-kagent-adk-go/go.mod
+          cache-dependency-path: integrations/kagent/appa-kagent-adk-go/go.sum
+      - name: Format and vet
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the image to test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: integrations/kagent/appa-kagent-adk-go
+          load: true
+          tags: appa-kagent-adk-go:test
+      - name: Test, with the real runtime and the built image
+        env:
+          APPA_TEST_RUNTIME_IMAGE: ${{ env.RUNTIME }}
+          APPA_TEST_IMAGE: appa-kagent-adk-go:test
+        run: go test ./...
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/kagent-1.0'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/kagent-1.0'
+        id: publish
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: integrations/kagent/appa-kagent-adk-go
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:${{ env.VERSION }}-${{ github.sha }}
+      - name: Show the digest
+        if: steps.publish.outputs.digest != ''
+        env:
+          DIGEST: ${{ steps.publish.outputs.digest }}
+        run: echo "\`$IMAGE:$VERSION@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"

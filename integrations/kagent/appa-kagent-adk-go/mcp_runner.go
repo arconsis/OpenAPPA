@@ -1,27 +1,34 @@
-// Runner assembly adapted from kagent af84a618cb6b go/adk/pkg/runner/adapter.go (Apache-2.0).
-// Delta: pass invocation-owned MCP discovery as an ADK request processor while
-// retaining the stock agent, model, memory, share tools, sessions and STS plugin.
+// Runner assembly adapted from kagent go/adk/pkg/runner/adapter.go at
+// v1.0.1, commit 558e3d761d8e (Apache-2.0). The gate owns the MCP
+// connections, so it builds the agent without the stock toolsets and
+// adds its own tool source instead.
 package appakagentadk
 
 import (
 	"context"
 	"fmt"
-	"net/http"
-	"os"
+	"log/slog"
 	"strings"
 
-	"github.com/go-logr/logr"
-	"github.com/kagent-dev/kagent/go/adk/pkg/agent"
-	kagentmemory "github.com/kagent-dev/kagent/go/adk/pkg/memory"
-	"github.com/kagent-dev/kagent/go/adk/pkg/sts"
-	"github.com/kagent-dev/kagent/go/adk/pkg/tools"
-	"github.com/kagent-dev/kagent/go/api/adk"
-	adkmemory "google.golang.org/adk/v2/memory"
 	adkplugin "google.golang.org/adk/v2/plugin"
 	"google.golang.org/adk/v2/runner"
 	adksession "google.golang.org/adk/v2/session"
 	adktool "google.golang.org/adk/v2/tool"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/kagent-dev/kagent/go/adk/pkg/agent"
+	runtimeconfig "github.com/kagent-dev/kagent/go/adk/pkg/config"
+	"github.com/kagent-dev/kagent/go/adk/pkg/sts"
+	configv1 "github.com/kagent-dev/kagent/go/api/gen/kagent/config/v1"
+	"github.com/kagent-dev/kagent/go/pkg/logging"
 )
+
+// ControlToolset is the runtime-owned MCP toolset: execute_remedy_plan,
+// and for appa-guide its management tools.
+type ControlToolset struct {
+	URL   string
+	Tools []string
+}
 
 func agentNameFromAppName(appName string) string {
 	if idx := strings.LastIndex(appName, "__NS__"); idx >= 0 {
@@ -30,89 +37,39 @@ func agentNameFromAppName(appName string) string {
 	return appName
 }
 
-// CreateRunnerConfig builds a runner.Config and subagent session IDs for A2A
-// stamping (from remote agent wiring in the agent builder).
+// CreateDiscoveryRunnerConfig builds the runner of a gated agent. The
+// caller has refused every config feature the gate does not cover
+// (configguard.go), so no memory, sub-agent, remote agent or compaction
+// is wired here.
 func CreateDiscoveryRunnerConfig(
 	ctx context.Context,
-	agentConfig *adk.AgentConfig,
+	config *configv1.ADKConfig,
+	control ControlToolset,
 	sessionService adksession.Service,
 	appName string,
-	memoryService *kagentmemory.KagentMemoryService,
-	kagentURL string,
-	httpClient *http.Client,
 ) (runner.Config, *MCPDiscovery, error) {
-	log := logr.FromContextOrDiscard(ctx)
+	log := logging.FromContext(ctx)
+	propagation := runtimeconfig.ProcessConfig(config).GetTokenPropagation()
 
-	var extraTools []adktool.Tool
-	if memoryService != nil {
-		saveTool, err := kagentmemory.NewSaveMemoryTool(memoryService)
-		if err != nil {
-			return runner.Config{}, nil, fmt.Errorf("failed to create save_memory tool: %w", err)
-		}
-		extraTools = append(extraTools, saveTool)
-	}
-
-	if agentConfig.ShareTools != nil && *agentConfig.ShareTools && kagentURL != "" && httpClient != nil {
-		createTool, err := tools.NewCreateShareLinkTool(httpClient, kagentURL, appName)
-		if err != nil {
-			return runner.Config{}, nil, fmt.Errorf("failed to create create_share_link tool: %w", err)
-		}
-		listTool, err := tools.NewListShareLinksTool(httpClient, kagentURL, appName)
-		if err != nil {
-			return runner.Config{}, nil, fmt.Errorf("failed to create list_share_links tool: %w", err)
-		}
-		deleteTool, err := tools.NewDeleteShareLinkTool(httpClient, kagentURL, appName)
-		if err != nil {
-			return runner.Config{}, nil, fmt.Errorf("failed to create delete_share_link tool: %w", err)
-		}
-		extraTools = append(extraTools, createTool, listTool, deleteTool)
-		log.Info("Share link tools enabled")
-	}
-
-	stsPlugin, err := buildTokenPropagationPlugin(ctx, log)
+	stsPlugin, err := buildTokenPropagationPlugin(ctx, log, propagation)
 	if err != nil {
 		return runner.Config{}, nil, err
 	}
-
-	discovery, err := newMCPDiscovery(agentConfig, stsPlugin)
+	discovery, err := newMCPDiscovery(config.GetAgent(), control, propagation.GetEnabled(), stsPlugin)
 	if err != nil {
 		return runner.Config{}, nil, err
 	}
-	extraTools = append(extraTools, discovery)
-	extraTools = append(extraTools, discovery.resumeTools()...)
-	plain := discoveryAgentConfig(agentConfig)
-	for _, remote := range plain.RemoteAgents {
-		if remote.Url == "" {
-			continue
-		}
-		wrapped, err := newRemoteApprovalTool(remote, strings.EqualFold(os.Getenv("KAGENT_PROPAGATE_TOKEN"), "true"))
-		if err != nil {
-			return runner.Config{}, nil, fmt.Errorf("failed to create remote approval tool: %w", err)
-		}
-		extraTools = append(extraTools, wrapped)
-	}
-	// The wrapped tools keep the stock declarations and ordinary execution.
-	// Do not also construct the unwrapped copies under the same names.
-	plain.RemoteAgents = nil
-	adkAgent, err := agent.CreateGoogleADKAgent(ctx, &plain, agentNameFromAppName(appName), stsPlugin, extraTools...)
+	extraTools := append([]adktool.Tool{discovery}, discovery.resumeTools()...)
+	adkAgent, err := agent.CreateGoogleADKAgent(ctx, withoutMCPServers(config), agentNameFromAppName(appName), stsPlugin, extraTools...)
 	if err != nil {
 		return runner.Config{}, nil, fmt.Errorf("failed to create agent: %w", err)
 	}
-
-	adkSessionService := sessionService
-	if adkSessionService == nil {
-		adkSessionService = adksession.InMemoryService()
+	if sessionService == nil {
+		sessionService = adksession.InMemoryService()
 	}
-
 	if appName == "" {
 		appName = "kagent-app"
 	}
-
-	var runnerMemory adkmemory.Service
-	if memoryService != nil {
-		runnerMemory = memoryService
-	}
-
 	var adkPlugins []*adkplugin.Plugin
 	if stsPlugin != nil {
 		p, err := stsPlugin.ADKPlugin()
@@ -123,78 +80,36 @@ func CreateDiscoveryRunnerConfig(
 			adkPlugins = append(adkPlugins, p)
 		}
 	}
-
-	cfg := runner.Config{
+	return runner.Config{
 		AppName:        appName,
 		Agent:          adkAgent,
-		SessionService: adkSessionService,
-		MemoryService:  runnerMemory,
-		PluginConfig: runner.PluginConfig{
-			Plugins: adkPlugins,
-		},
-	}
-
-	return cfg, discovery, nil
+		SessionService: sessionService,
+		PluginConfig:   runner.PluginConfig{Plugins: adkPlugins},
+	}, discovery, nil
 }
 
-// discoveryAgentConfig leaves MCP wiring to discovery and gives every remote
-// delegation a fresh child session. A completed child trajectory cannot bind
-// another fork, and reusing its model history would cross parent boundaries.
-// The SDK supports this even when the cluster CRD cannot expose the setting.
-func discoveryAgentConfig(config *adk.AgentConfig) adk.AgentConfig {
-	plain := *config
-	plain.HttpTools, plain.SseTools = nil, nil
-	plain.RemoteAgents = append([]adk.RemoteAgentConfig(nil), config.RemoteAgents...)
-	for i := range plain.RemoteAgents {
-		plain.RemoteAgents[i].IsolateSessions = true
-	}
+// withoutMCPServers leaves MCP wiring to discovery. It copies the
+// config, so the source stays as kagent compiled it.
+func withoutMCPServers(config *configv1.ADKConfig) *configv1.ADKConfig {
+	plain := proto.CloneOf(config)
+	plain.Agent.HttpTools, plain.Agent.SseTools = nil, nil
 	return plain
 }
 
-func buildTokenPropagationPlugin(ctx context.Context, log logr.Logger) (*sts.TokenPropagationPlugin, error) {
-	propagateToken := strings.EqualFold(strings.TrimSpace(os.Getenv("KAGENT_PROPAGATE_TOKEN")), "true")
-	stsWellKnownURI := strings.TrimSpace(os.Getenv("STS_WELL_KNOWN_URI"))
-	if !propagateToken && stsWellKnownURI == "" {
+func buildTokenPropagationPlugin(ctx context.Context, log *slog.Logger, config *configv1.TokenPropagationConfig) (*sts.TokenPropagationPlugin, error) {
+	stsWellKnownURI := config.GetStsWellKnownUri()
+	if !config.GetEnabled() && stsWellKnownURI == "" {
 		return nil, nil
 	}
-
-	// Propagate-only mode: keep parity with Python by enabling plugin without STS exchange.
 	if stsWellKnownURI == "" {
-		log.Info("Enabling token propagation plugin without STS exchange")
+		log.InfoContext(ctx, "enabling token propagation plugin without STS exchange")
 		return sts.NewTokenPropagationPlugin(nil, log, nil, nil), nil
 	}
-	defaultSTSConfig := sts.DefaultSTSConfig(stsWellKnownURI)
-
-	integration, err := sts.NewSTSIntegration(
-		stsWellKnownURI,
-		"",
-		nil, // fetchActorToken
-		nil, // getSubjectToken
-		defaultSTSConfig.Timeout,
-		*defaultSTSConfig.VerifySSL,
-		defaultSTSConfig.UseIssuerHost,
-	)
+	defaults := sts.DefaultSTSConfig(stsWellKnownURI)
+	integration, err := sts.NewSTSIntegration(stsWellKnownURI, "", nil, nil, defaults.Timeout, *defaults.VerifySSL, defaults.UseIssuerHost)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize STS integration: %w", err)
 	}
-
-	// RFC 8707 resource / RFC 8693 audience scope the exchanged token to a
-	// backend. Both are repeatable; empty values are omitted from the request.
-	resource := splitCSV(os.Getenv("KAGENT_STS_RESOURCE"))
-	audience := splitCSV(os.Getenv("KAGENT_STS_AUDIENCE"))
-
-	log.Info("Enabling STS token propagation plugin", "wellKnownURI", stsWellKnownURI)
-	return sts.NewTokenPropagationPlugin(integration, log, resource, audience), nil
-}
-
-// splitCSV parses a comma-separated value into trimmed, non-empty entries,
-// returning nil when none are present so the exchange target stays unset.
-func splitCSV(v string) []string {
-	var out []string
-	for p := range strings.SplitSeq(v, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
+	log.InfoContext(ctx, "enabling STS token propagation plugin", "well_known_uri", stsWellKnownURI)
+	return sts.NewTokenPropagationPlugin(integration, log, config.GetResources(), config.GetAudiences()), nil
 }

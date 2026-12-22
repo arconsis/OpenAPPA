@@ -1,19 +1,23 @@
-# The OpenAPPA Go runtime image: the stock kagent go runtime
-# construction, built from source, and AppaPluginKagent while
-# `APPA_ENABLED` is true. The image leaves that knob unset, so it
-# serves the stock runtime. kagent's controller derives this image's
-# name from the python one — the last path segment becomes
-# `golang-adk` — so tag that alias beside appa-kagent-adk.
-# Each FROM and COPY --from pins its base image by digest. The tag beside the digest names the version.
-FROM golang:1.26-bookworm@sha256:dc40a13b61304647ed7e5d581d246b86413dfc29d63c6d018310feb93cd98fc0 AS build
+# The gated kagent 1.0 agent image: kagent's own Go runtime image with
+# its /app replaced by the same runtime plus AppaPluginKagent. The gate
+# is on while APPA_ENABLED is true; without it the image serves the
+# stock runtime.
+#
+# KAGENT_IMAGE must be the version go.mod pins and the cluster runs.
+FROM --platform=$BUILDPLATFORM golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS build
+ARG TARGETOS TARGETARCH
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/appa-kagent-adk-go ./cmd/appa-kagent-adk-go
+RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/app ./cmd/appa-kagent-adk-go
 
-FROM dhi.io/static:20261020-alpine3.23@sha256:c262b6bf548a9adeb9fdc24fc7b845cd52010b8a47d3515abb5dddb4d172184b
-WORKDIR /home/nonroot
-COPY --from=build /out/appa-kagent-adk-go /usr/local/bin/appa-kagent-adk-go
-# The controller sends --host, --port and --filepath; /config is its mount.
-ENTRYPOINT ["/usr/local/bin/appa-kagent-adk-go"]
+# ghcr.io/kagent-dev/kagent/golang-adk:1.0.1
+FROM ghcr.io/kagent-dev/kagent/golang-adk@sha256:d3b1151d39c529a6f921a58a995ff699963012001d2e5075f69bf613abebc24d
+COPY --from=build /out/app /app
+COPY licenses /licenses
+LABEL org.opencontainers.image.source=https://github.com/arconsis/OpenAPPA \
+      org.opencontainers.image.title=appa-kagent-adk-go \
+      org.opencontainers.image.description="kagent 1.0.1 Go agent runtime with the OpenAPPA policy plugin" \
+      org.opencontainers.image.licenses="MIT AND Apache-2.0"

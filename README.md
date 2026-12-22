@@ -1,3 +1,7 @@
+> [!NOTE]
+> arconsis fork. The branch `kagent-1.0` ports the kagent plugin to kagent 1.0.1:
+> [what differs, settings and limits](integrations/kagent/appa-kagent-adk-go/KAGENT-1.0.md).
+
 <div align="center">
 
 <picture>
